@@ -680,6 +680,21 @@ final class ResumeOnce: @unchecked Sendable {
     }
 }
 
+/// Whether macOS has its text model ready. When it drops its cached copy, the first read takes about half a minute.
+nonisolated(unsafe) var recognizerWarm = false
+
+/// Reads a blank image at launch, so that slow first setup happens before the reader marks anything.
+func warmUpRecognizer() {
+    DispatchQueue.global(qos: .userInitiated).async {
+        let start = Date()
+        let context = CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        if let blank = context?.makeImage() { _ = try? recognizeLinesNow(in: blank) }
+        recognizerWarm = true
+        note("text recognition ready in \(String(format: "%.1f", Date().timeIntervalSince(start)))s")
+    }
+}
+
 /// Text recognition can wait on the main thread, so running it there would freeze the whole app.
 func recognizeLines(in image: CGImage) async throws -> [ScreenLine] {
     let request = VNRecognizeTextRequest()
@@ -693,7 +708,8 @@ func recognizeLines(in image: CGImage) async throws -> [ScreenLine] {
                 if once.claim() { continuation.resume(throwing: error) }
             }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+        // Until the warm-up finishes, a read waits behind it, so it gets the time that setup needs.
+        DispatchQueue.global().asyncAfter(deadline: .now() + (recognizerWarm ? 10 : 60)) {
             guard once.claim() else { return }
             request.cancel()
             continuation.resume(throwing: RecognitionTimedOut())

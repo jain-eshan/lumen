@@ -179,6 +179,7 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         registerShortcuts()
         watchInput()
         note("launched; screen recording \(CGPreflightScreenCaptureAccess()), accessibility \(AXIsProcessTrusted())")
+        warmUpRecognizer()
         do {
             try speech.start()
         } catch {
