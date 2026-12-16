@@ -12,6 +12,8 @@ struct ScreenLine: Equatable {
     var confidence: Float = 1
     /// True for a line made from one whole row of a table by `tableAware`.
     var tableRow = false
+    /// For a control found through Accessibility rather than read off the screen, what kind it is, such as "button".
+    var control: String?
 }
 
 /// The characters of one screen line covered by a spoken sentence.
@@ -117,6 +119,56 @@ func readableLines(_ lines: [ScreenLine]) -> [ScreenLine] {
             // A line ending in › is a folded section, such as Claude's "Checking whether..." thinking summary.
             && !line.text.trimmingCharacters(in: .whitespaces).hasSuffix("\u{203A}")
     }
+}
+
+/// Screen lines numbered for Ask, so an answer can point at one, as in "[12] Export".
+func numberedScreenText(_ lines: [ScreenLine]) -> String {
+    lines.enumerated().map { "[\($0.offset)] \($0.element.text)" + ($0.element.control.map { " (\($0))" } ?? "") }.joined(separator: "\n")
+}
+
+/// The screen text for Ask with the named controls it cannot read off the screen: the menu bar titles first, then
+/// the text, then buttons that show only an icon. A control whose name is already on screen where it sits is left out.
+func withControls(_ controls: [ScreenControl], _ lines: [ScreenLine], in area: CGRect) -> [ScreenLine] {
+    let added = controls.compactMap { control -> ScreenLine? in
+        let box = captureBox(of: control.frame, in: area)
+        let name = normalized(control.name)
+        if lines.contains(where: { $0.box.intersects(box) && normalized($0.text).contains(name) }) { return nil }
+        return ScreenLine(text: control.name, box: box, control: control.kind)
+    }
+    return added.filter { $0.control == "menu" } + lines + added.filter { $0.control != "menu" }
+}
+
+/// Where the words an answer points at are, in the same fractions as `ScreenLine.box`. It looks on the numbered
+/// line first, then on the one other line that holds those words. Anything less certain points nowhere.
+func pointedBox(_ point: ScreenPoint, in lines: [ScreenLine]) -> CGRect? {
+    let words = point.words.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !words.isEmpty else { return nil }
+    func place(on line: ScreenLine) -> CGRect? {
+        // A control is circled whole: its name may not be written on it at all.
+        if line.control != nil { return line.text.range(of: words, options: [.caseInsensitive, .diacriticInsensitive]) == nil ? nil : line.box }
+        guard line.box.width > 0, let range = line.text.range(of: words, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+        let count = CGFloat(max(line.text.count, 1))
+        let start = CGFloat(line.text.distance(from: line.text.startIndex, to: range.lowerBound)) / count
+        let end = CGFloat(line.text.distance(from: line.text.startIndex, to: range.upperBound)) / count
+        return CGRect(x: line.box.minX + line.box.width * start, y: line.box.minY, width: line.box.width * (end - start), height: line.box.height)
+    }
+    if lines.indices.contains(point.line), let box = place(on: lines[point.line]) { return box }
+    let elsewhere = lines.compactMap(place)
+    return elsewhere.count == 1 ? elsewhere[0] : nil
+}
+
+/// Screen points from the top left as a box in fractions of a captured area, measured from its bottom-left corner.
+/// Something outside the area, such as the menu bar, gets fractions below 0 or above 1.
+func captureBox(of frame: CGRect, in area: CGRect) -> CGRect {
+    guard area.width > 0, area.height > 0 else { return .zero }
+    return CGRect(x: (frame.minX - area.minX) / area.width, y: 1 - (frame.maxY - area.minY) / area.height,
+                  width: frame.width / area.width, height: frame.height / area.height)
+}
+
+/// A box in fractions of a captured area, measured from its bottom-left corner, as screen points from the top left.
+func screenRect(of box: CGRect, in area: CGRect) -> CGRect {
+    CGRect(x: area.minX + box.minX * area.width, y: area.minY + (1 - box.maxY) * area.height,
+           width: box.width * area.width, height: box.height * area.height)
 }
 
 /// Whether new text is worth speaking. Long lines are, and so is a short finished sentence such as "Go ahead.",

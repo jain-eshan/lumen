@@ -57,6 +57,21 @@ struct DragMemory {
         panel.setFrameOrigin(origin)
         placed = (origin, home, screen)
     }
+    /// Records that Lumen itself moved the panel, so the move is not taken for a drag.
+    mutating func moved(_ panel: NSPanel) {
+        placed?.origin = panel.frame.origin
+    }
+}
+
+/// Where to put a box so it no longer covers `obstacle`: straight below it, or else straight above it, kept on the
+/// screen. Nil when it does not cover it, or when neither fits.
+func frameAvoiding(_ obstacle: NSRect, for box: NSRect, within screen: NSRect, gap: CGFloat = 12) -> NSRect? {
+    guard box.intersects(obstacle) else { return nil }
+    let x = min(max(box.minX, screen.minX), max(screen.maxX - box.width, screen.minX))
+    let below = NSRect(x: x, y: obstacle.minY - gap - box.height, width: box.width, height: box.height)
+    if below.minY >= screen.minY { return below }
+    let above = NSRect(x: x, y: obstacle.maxY + gap, width: box.width, height: box.height)
+    return above.maxY <= screen.maxY ? above : nil
 }
 
 /// The rounded dark panel behind the purpose box and the playback bar.
@@ -456,5 +471,58 @@ final class JumpView: NSView {
 
     override func keyDown(with event: NSEvent) {
         if Int(event.keyCode) == kVK_Escape { onCancel?() }
+    }
+}
+
+/// A ring around what an answer points at, with a short label, so the reader can see where to look. It never acts.
+final class PointerRingView: NSView {
+    static let margin: CGFloat = 14
+    static let labelHeight: CGFloat = 26
+    static let gap: CGFloat = 6
+    /// How far the label reaches below the thing it points at, to tell whether it fits under it.
+    static var labelSpace: CGFloat { gap + labelHeight + margin }
+    /// The ring, in this view's coordinates.
+    let ring: NSRect
+    private let pill: NSRect
+
+    /// Rings a target of `size`, with the label under it, or over it when there is no room underneath.
+    init(target size: NSSize, label text: String, above: Bool) {
+        let field = NSTextField(labelWithString: text)
+        field.font = .systemFont(ofSize: 13, weight: .semibold)
+        field.textColor = Palette.surface
+        field.alignment = .center
+        field.lineBreakMode = .byTruncatingTail
+        let ringSize = NSSize(width: max(size.width + 16, 40), height: max(size.height + 12, 30))
+        let pillWidth = min(field.intrinsicContentSize.width + 24, 260)
+        let width = max(ringSize.width, pillWidth) + Self.margin * 2
+        let height = ringSize.height + Self.gap + Self.labelHeight + Self.margin * 2
+        let ringY = above ? Self.margin : Self.margin + Self.labelHeight + Self.gap
+        let pillY = above ? Self.margin + ringSize.height + Self.gap : Self.margin
+        ring = NSRect(x: (width - ringSize.width) / 2, y: ringY, width: ringSize.width, height: ringSize.height)
+        pill = NSRect(x: (width - pillWidth) / 2, y: pillY, width: pillWidth, height: Self.labelHeight)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let textHeight = field.intrinsicContentSize.height
+        field.frame = NSRect(x: pill.minX + 10, y: pill.midY - textHeight / 2, width: pill.width - 20, height: textHeight)
+        addSubview(field)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.saveGraphicsState()
+        let glow = NSShadow()
+        glow.shadowColor = Palette.accent.withAlphaComponent(0.9)
+        glow.shadowBlurRadius = 10
+        glow.set()
+        let radius = min(ring.height / 2, 12)
+        let outline = NSBezierPath(roundedRect: ring, xRadius: radius, yRadius: radius)
+        outline.lineWidth = 3
+        Palette.accent.setStroke()
+        outline.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+        Palette.accent.setFill()
+        NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
     }
 }

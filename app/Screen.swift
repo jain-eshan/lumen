@@ -110,3 +110,85 @@ func windowRect(at point: CGPoint) -> CGRect? { topWindow(at: point)?.bounds }
 func windowDetails(_ id: CGWindowID) -> WatchedWindow? {
     (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first.flatMap(watchedWindow(from:))
 }
+
+// MARK: - Named controls
+
+func axValue(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    var result: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
+}
+
+/// An element's place on screen, in points from the top left of the main display.
+func axFrame(_ element: AXUIElement) -> CGRect {
+    var origin = CGPoint.zero, size = CGSize.zero
+    if let v = axValue(element, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &origin) }
+    if let v = axValue(element, kAXSizeAttribute) { AXValueGetValue(v as! AXValue, .cgSize, &size) }
+    return CGRect(origin: origin, size: size)
+}
+
+/// A control that Accessibility names, such as an icon-only button or a menu bar title, with its place on screen in
+/// points from the top left.
+struct ScreenControl: Equatable {
+    let name: String
+    let kind: String
+    let frame: CGRect
+}
+
+/// What kind of control an Accessibility role is, in words Claude can use, or nil for anything that is not one.
+/// Only names are read, never values, so the text inside a field, password fields included, is never seen.
+func controlKind(role: String, subrole: String?) -> String? {
+    switch role {
+    case "AXButton", "AXMenuButton": "button"
+    case "AXPopUpButton": "pop-up menu"
+    case "AXCheckBox": "checkbox"
+    case "AXRadioButton": "tab"
+    case "AXMenuBarItem": "menu"
+    case "AXTextField" where subrole == "AXSearchField": "search field"
+    default: nil
+    }
+}
+
+/// The named controls of the app's window inside `area`, and the titles in the menu bar of the app in front.
+/// It stops after a few thousand elements or half a second, so a huge web page cannot hold Ask up.
+func screenControls(pid: pid_t?, in area: CGRect, menuBarOf menuPID: pid_t?) -> [ScreenControl] {
+    guard AXIsProcessTrusted() else { return [] }
+    var found: [ScreenControl] = []
+    func control(_ element: AXUIElement) -> ScreenControl? {
+        let subrole = axValue(element, kAXSubroleAttribute) as? String
+        guard let role = axValue(element, kAXRoleAttribute) as? String, let kind = controlKind(role: role, subrole: subrole) else { return nil }
+        // The window's close, minimise and full-screen buttons have no name, only a kind such as "full screen button".
+        let windowButton = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].contains(subrole ?? "")
+        let names = windowButton ? [kAXRoleDescriptionAttribute] : [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
+        let name = names.lazy.compactMap { (axValue(element, $0) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        let frame = axFrame(element)
+        guard !name.isEmpty, name.count <= 40, frame.width > 0, frame.height > 0 else { return nil }
+        return ScreenControl(name: name, kind: kind, frame: frame)
+    }
+    if let menuPID {
+        let app = AXUIElementCreateApplication(menuPID)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        if let bar = axValue(app, kAXMenuBarAttribute) {
+            // The first title is the Apple menu.
+            found += ((axValue(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement]) ?? []).dropFirst().compactMap(control)
+        }
+    }
+    guard let pid else { return found }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    let windows = (axValue(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    guard let window = windows.max(by: { axFrame($0).intersection(area).width * axFrame($0).intersection(area).height
+                                         < axFrame($1).intersection(area).width * axFrame($1).intersection(area).height }) else { return found }
+    let deadline = Date().addingTimeInterval(0.5)
+    var queue = [window], visited = 0
+    while !queue.isEmpty, visited < 4000, Date() < deadline {
+        let element = queue.removeFirst()
+        visited += 1
+        let frame = axFrame(element)
+        // Whatever lies wholly outside the area is skipped with everything inside it.
+        if frame.width > 0, frame.height > 0, !frame.intersects(area) { continue }
+        if let item = control(element) { found.append(item) }
+        queue += (axValue(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    }
+    return found
+}

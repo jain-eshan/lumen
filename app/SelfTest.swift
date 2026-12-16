@@ -174,6 +174,60 @@ func runSelfTest() -> Int32 {
     check("opens ordinary web sources", safeSourceURL("https://www.python.org/downloads/") != nil)
     check("refuses unsafe source links", safeSourceURL("file:///etc/passwd") == nil && safeSourceURL("javascript:alert(1)") == nil)
 
+    // Guide: an answer can point at a numbered screen line, and Lumen circles those words.
+    let pointingReply = #"{"is_error":false,"structured_output":{"spoken":"Use Export in the File menu.","sources":[],"point":{"line":1,"words":"Export","label":"Export"}}}"#
+    let pointing = (try? ClaudeCode.structuredOutput(Data(pointingReply.utf8))).flatMap { try? JSONDecoder().decode(SpokenAnswer.self, from: $0) }
+    check("reads where an answer points", pointing?.point == ScreenPoint(line: 1, words: "Export", label: "Export"))
+    let notPointing = #"{"is_error":false,"structured_output":{"spoken":"It is 3.15.","sources":[],"point":null}}"#
+    check("an answer may point nowhere", (try? ClaudeCode.structuredOutput(Data(notPointing.utf8))).flatMap { try? JSONDecoder().decode(SpokenAnswer.self, from: $0) }.map { $0.point == nil } == true)
+    let toolbar = [ScreenLine(text: "Report.pdf", box: CGRect(x: 0.1, y: 0.9, width: 0.2, height: 0.04)),
+                   ScreenLine(text: "Share Export Print", box: CGRect(x: 0.5, y: 0.9, width: 0.36, height: 0.04)),
+                   ScreenLine(text: "Revenue grew in every region.", box: CGRect(x: 0.1, y: 0.5, width: 0.6, height: 0.04))]
+    check("numbers the screen lines for Claude", numberedScreenText(toolbar).hasPrefix("[0] Report.pdf\n[1] Share Export Print"))
+    let exportBox = pointedBox(ScreenPoint(line: 1, words: "export", label: "Export"), in: toolbar)
+    check("circles only the named words on the line", exportBox.map { $0.minX > 0.6 && $0.maxX < 0.76 && $0.minY == 0.9 } == true)
+    check("finds the words on another line when the number is off", pointedBox(ScreenPoint(line: 0, words: "Revenue", label: "Revenue"), in: toolbar)?.minY == 0.5)
+    check("points nowhere when the words are not on screen", pointedBox(ScreenPoint(line: 1, words: "Delete", label: "Delete"), in: toolbar) == nil)
+    check("points nowhere for a line that does not exist", pointedBox(ScreenPoint(line: 40, words: "Save", label: "Save"), in: toolbar) == nil)
+    check("points nowhere when the words are on several lines", pointedBox(ScreenPoint(line: 9, words: "re", label: "Re"), in: toolbar) == nil)
+    check("places a pointed box on the screen", screenRect(of: CGRect(x: 0.5, y: 0.75, width: 0.25, height: 0.25), in: CGRect(x: 100, y: 200, width: 400, height: 800))
+        == CGRect(x: 300, y: 200, width: 100, height: 200))
+    // Icon-only buttons and the menu bar come from Accessibility, since they cannot be read off the screen.
+    let window = CGRect(x: 100, y: 200, width: 1000, height: 500)
+    check("turns a place on screen into the capture's fractions and back", screenRect(of: captureBox(of: CGRect(x: 350, y: 300, width: 40, height: 20), in: window), in: window)
+        == CGRect(x: 350, y: 300, width: 40, height: 20))
+    let controls = [ScreenControl(name: "File", kind: "menu", frame: CGRect(x: 60, y: 0, width: 40, height: 24)),
+                    ScreenControl(name: "Share", kind: "button", frame: CGRect(x: 600, y: 210, width: 28, height: 28)),
+                    ScreenControl(name: "Export", kind: "button", frame: CGRect(x: 680, y: 245, width: 60, height: 20))]
+    let ocr = [ScreenLine(text: "Report.pdf", box: captureBox(of: CGRect(x: 120, y: 210, width: 200, height: 24), in: window)),
+               ScreenLine(text: "Export", box: captureBox(of: CGRect(x: 682, y: 246, width: 56, height: 18), in: window))]
+    let merged = withControls(controls, ocr, in: window)
+    check("adds the menu bar first and icon-only buttons last", merged.map(\.text) == ["File", "Report.pdf", "Export", "Share"])
+    check("leaves out a button whose name is already on screen", merged.filter { $0.text == "Export" }.count == 1 && merged[2].control == nil)
+    check("tells Claude which lines are controls", numberedScreenText(merged).hasPrefix("[0] File (menu)\n[1] Report.pdf") && numberedScreenText(merged).hasSuffix("[3] Share (button)"))
+    let shareRect = pointedBox(ScreenPoint(line: 3, words: "Share", label: "Share"), in: merged).map { screenRect(of: $0, in: window) }
+    check("circles a whole icon-only button", shareRect.map { abs($0.minX - 600) < 0.01 && abs($0.minY - 210) < 0.01 && abs($0.width - 28) < 0.01 && abs($0.height - 28) < 0.01 } == true)
+    let menuRect = pointedBox(ScreenPoint(line: 0, words: "File", label: "File menu"), in: merged).map { screenRect(of: $0, in: window) }
+    check("circles a menu bar title outside the window", menuRect.map { abs($0.minX - 60) < 0.01 && abs($0.minY) < 0.01 && abs($0.width - 40) < 0.01 } == true)
+    check("knows which roles are controls", controlKind(role: "AXButton", subrole: nil) == "button" && controlKind(role: "AXTextField", subrole: "AXSearchField") == "search field"
+        && controlKind(role: "AXTextField", subrole: nil) == nil && controlKind(role: "AXSecureTextField", subrole: nil) == nil && controlKind(role: "AXStaticText", subrole: nil) == nil)
+    let visible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+    check("moves the answer card below the ring it covers", frameAvoiding(NSRect(x: 600, y: 700, width: 90, height: 70), for: NSRect(x: 400, y: 500, width: 600, height: 300), within: visible)
+        == NSRect(x: 400, y: 388, width: 600, height: 300))
+    check("moves the answer card above a ring near the bottom", frameAvoiding(NSRect(x: 600, y: 100, width: 90, height: 70), for: NSRect(x: 400, y: 20, width: 600, height: 300), within: visible)
+        == NSRect(x: 400, y: 182, width: 600, height: 300))
+    check("leaves the answer card alone when it does not cover the ring", frameAvoiding(NSRect(x: 50, y: 50, width: 90, height: 70), for: NSRect(x: 400, y: 500, width: 600, height: 300), within: visible) == nil)
+    var cardMemory = DragMemory()
+    let card = NSPanel(floatingAt: .floating, frame: NSRect(x: 400, y: 500, width: 600, height: 300))
+    cardMemory.place(card, home: NSPoint(x: 400, y: 500), on: visible, opening: true, among: [visible])
+    card.setFrameOrigin(NSPoint(x: 400, y: 388))
+    cardMemory.moved(card)
+    cardMemory.place(card, home: NSPoint(x: 400, y: 500), on: visible, among: [visible])
+    check("moving the card off the ring is not remembered as a drag", card.frame.origin == NSPoint(x: 400, y: 500))
+    let ring = PointerRingView(target: NSSize(width: 64, height: 20), label: "Export", above: false)
+    let ringAbove = PointerRingView(target: NSSize(width: 64, height: 20), label: "Export", above: true)
+    check("puts the label under the ring, or over it near the bottom of the screen", ring.ring.minY > ringAbove.ring.minY && ring.ring.width >= 64)
+
     func cell(_ text: String, x: CGFloat, top: CGFloat, width: CGFloat = 0.12) -> ScreenLine {
         ScreenLine(text: text, box: CGRect(x: x, y: top - 0.02, width: width, height: 0.02))
     }

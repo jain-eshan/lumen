@@ -60,6 +60,8 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var barHide: DispatchWorkItem?
     private var highlightPanel: NSPanel?
     private var highlightView: HighlightView?
+    private var pointerPanel: NSPanel?
+    private var pointerFade: DispatchWorkItem?
     private var selectedRect: CGRect?
     private var readingRect: CGRect?
     private var previousApp: NSRunningApplication?
@@ -569,13 +571,16 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func watchInput() {
-        NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+        NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .keyDown, .leftMouseDown]) { [weak self] event in
             let synthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == syntheticScrollMarker
             let type = event.type
             let isEscape = type == .keyDown && Int(event.keyCode) == kVK_Escape
             let location = NSEvent.mouseLocation
             Task { @MainActor in
-                guard let self, self.narration != nil || self.isAskBusy else { return }
+                guard let self else { return }
+                // A click, a scroll or Esc means the reader has seen the ring, or that what it circled has moved.
+                if isEscape || type != .keyDown { self.hidePointer() }
+                guard self.narration != nil || self.isAskBusy else { return }
                 if isEscape {
                     if self.jumpPanel != nil || self.isFindingJump { self.cancelJump() } else { self.stopReading() }
                 } else if type == .scrollWheel, !synthetic, let rect = self.readingRect, bottomLeftRect(from: rect).contains(location) {
@@ -1045,6 +1050,7 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func closeAnswerCard() {
+        hidePointer()
         guard let panel = answerPanel else { return }
         askDrag.noteDrag(of: panel)
         if panel.isKeyWindow { askReturnApp?.activate() }
@@ -1117,6 +1123,7 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func beginAnswer(question: String) {
+        hidePointer()
         isAnswering = true
         showAsk(status: "Thinking", question)
         if !isSimulatingAsk { showAnswerCard(question, .thinking) }
@@ -1132,7 +1139,7 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 guard !Task.isCancelled else { return }
                 await self?.say("One moment.")
             }
-            let reply = try await Assistant.answer(question: question, screen: screen, currentSentence: statusBeforePause?.1 ?? "", history: askHistory)
+            let reply = try await Assistant.answer(question: question, screen: numberedScreenText(screen.lines), currentSentence: statusBeforePause?.1 ?? "", history: askHistory)
             holdOn.cancel()
             await holdOn.value
             try Task.checkCancellation()
@@ -1140,10 +1147,20 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             askHistory.append((question, reply.spoken))
             askHistory = Array(askHistory.suffix(6))
             note(String(format: "answer ready in %.1f seconds with %d sources", Date().timeIntervalSince(began), lastSources.count))
-            if isSimulatingAsk { note("TEST question: \(question) | answer: \(reply.spoken) | sources: \(lastSources.map(\.absoluteString))") }
+            if isSimulatingAsk { note("TEST question: \(question) | answer: \(reply.spoken) | sources: \(lastSources.map(\.absoluteString)) | point: \(String(describing: reply.point))") }
             updateControls()
             let lines = sentences(in: reply.spoken)
             if answerPanel != nil { showAnswerCard(question, .said(lines)) }
+            if let point = reply.point {
+                if let box = pointedBox(point, in: screen.lines) {
+                    let rect = screenRect(of: box, in: screen.area)
+                    showPointer(at: rect, label: point.label)
+                    let kind = screen.lines.indices.contains(point.line) ? screen.lines[point.line].control ?? "text" : "text"
+                    note("pointing at line \(point.line) of \(screen.lines.count), a \(kind)" + (isSimulatingAsk ? " at \(rect)" : ""))
+                } else {
+                    note("answer pointed at line \(point.line), but those words are not on screen")
+                }
+            }
             var audio: [Int: Task<URL, Error>] = [:]
             // Clips made ahead are deleted too when the answer is cancelled partway.
             defer { discardClips(audio.values) }
@@ -1212,14 +1229,61 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     /// Reads the area being narrated, or the window under the cursor when nothing is being read.
-    private func screenContext() async -> String {
-        var area = narration == nil ? topWindow(at: globalCursorLocation())?.bounds : currentRect
+    /// The text Ask sends, from the reading area or else the window under the pointer, and where that area is.
+    private func screenContext() async -> (lines: [ScreenLine], area: CGRect) {
+        let window = narration == nil ? topWindow(at: globalCursorLocation()) : watchedWindow
+        var area = narration == nil ? window?.bounds : currentRect
         if let rect = area, let screen = NSScreen.screens.first(where: { topLeftRect(from: $0.frame).intersects(rect) }) {
             area = rect.intersection(topLeftRect(from: screen.frame))
         }
         guard let area, area.width >= 8, area.height >= 8, let image = try? await capture(area),
-              let lines = try? await recognizeLines(in: image) else { return "" }
-        return readableLines(lines).map(\.text).joined(separator: "\n")
+              let lines = try? await recognizeLines(in: image) else { return ([], .zero) }
+        // The menu bar on screen belongs to the app in front, which is the one Ask was opened over while its box was up.
+        let front = NSWorkspace.shared.frontmostApplication.flatMap { $0 == NSRunningApplication.current ? nil : $0 } ?? askReturnApp
+        let pid = window?.pid, menuPID = front?.processIdentifier
+        let controls = await Task.detached { screenControls(pid: pid, in: area, menuBarOf: menuPID) }.value
+        return (withControls(controls, readableLines(lines), in: area), area)
+    }
+
+    /// Circles what an answer points at. It stays while the answer is spoken and fades a few seconds after.
+    private func showPointer(at rect: CGRect, label: String) {
+        hidePointer()
+        let target = bottomLeftRect(from: rect)
+        let visible = NSScreen.screens.first { $0.frame.intersects(target) }?.visibleFrame ?? .zero
+        let view = PointerRingView(target: target.size, label: label, above: target.minY - PointerRingView.labelSpace < visible.minY)
+        let size = view.frame.size
+        let panel = NSPanel(floatingAt: .statusBar, frame: NSRect(x: target.midX - size.width / 2, y: target.midY - view.ring.midY, width: size.width, height: size.height))
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.contentView = view
+        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = still ? 1 : 0
+        panel.orderFrontRegardless()
+        if !still { NSAnimationContext.runAnimationGroup { $0.duration = 0.25; panel.animator().alphaValue = 1 } }
+        pointerPanel = panel
+        // The answer card is moved out of the way if it covers what the ring points at, without counting as a drag.
+        if let card = answerPanel, let screen = NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) }),
+           let clear = frameAvoiding(panel.frame, for: card.frame, within: screen.visibleFrame) {
+            askDrag.noteDrag(of: card)
+            card.setFrameOrigin(clear.origin)
+            askDrag.moved(card)
+        }
+    }
+
+    private func fadePointer(after seconds: Double) {
+        guard pointerPanel != nil else { return }
+        pointerFade?.cancel()
+        let fade = DispatchWorkItem { [weak self] in self?.hidePointer() }
+        pointerFade = fade
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: fade)
+    }
+
+    private func hidePointer() {
+        pointerFade?.cancel()
+        pointerFade = nil
+        pointerPanel?.orderOut(nil)
+        pointerPanel = nil
     }
 
     private func stopAnswer() {
@@ -1240,6 +1304,7 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     private func finishAsk(_ message: String?) {
+        fadePointer(after: 8)
         isAnswering = false
         askTask = nil
         answerHighlight?(nil)
@@ -2437,6 +2502,8 @@ final class NarratorApp: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         lastSources = []
         isAnswering = false
         save(purposeContent(purpose: "").view, "purpose")
+        save(PointerRingView(target: NSSize(width: 64, height: 20), label: "Export", above: false), "pointer-ring")
+        save(PointerRingView(target: NSSize(width: 18, height: 18), label: "Share", above: true), "pointer-ring-above")
         for pose in LumenArt.poses {
             let lumen = PetView(frame: NSRect(origin: .zero, size: pet.size))
             lumen.pose = pose
