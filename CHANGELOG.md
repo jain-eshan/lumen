@@ -2,6 +2,17 @@
 
 Every release is on the [releases page](https://github.com/jain-eshan/lumen/releases), with the download and its SHA-256. Newest first.
 
+## 1.5: Ask shows you where
+
+- **Ask points at things.** Ask "where do I export this?" or "how do I share this PDF?" and, along with the spoken answer, Lumen draws an amber ring with a short label around the button or word to use next. If it takes several steps, it points at the first one and says the rest; ask "what next?" in the follow-up box for the next. The ring fades 8 seconds after the answer ends, or as soon as you click, scroll or press Esc.
+- **It only shows, never acts.** Lumen does not click or type for you.
+- **No picture of your screen leaves your Mac.** Ask already sent the text it read from the window. It now numbers those lines, Claude names a line and the words on it, and Lumen draws the ring where it found them. If those words aren't on screen, there is no ring.
+- **Icon-only buttons and the menu bar.** Text recognition can't see a button that is only an icon, and the menu bar sits outside the window Ask reads. Lumen now finds both through Accessibility, which it already had permission for: the names of the window's buttons, tabs and search fields, and the menu bar titles of the app in front. Names only, never what is typed in a field. It stops after half a second, so a huge page cannot hold Ask up. In a Finder window it found 25 controls in under 0.1 seconds.
+- **The answer card moves out of the way.** If the card covers what the ring points at, it moves just below the ring, or above it near the bottom of the screen. That move is not remembered as one of your drags.
+- **Checks.** 21 new self-tests (154 in all) cover reading the answer, finding the words, adding buttons and menus, placing the ring and its label, and moving the card.
+
+The idea comes from the Guide mode in [Freefall](https://github.com/walidboulanouar/freefall), an MIT-licensed voice agent for Mac. No code was copied.
+
 ## 1.4.1: Follow reads the whole reply
 
 Fixes to Follow, the mode that reads Claude's replies as they arrive. It was missing text and reading things it should not, most of all when the selected area covered more than the chat column.

@@ -395,16 +395,7 @@ final class Pet: NSObject {
         var bar: ClosedRange<CGFloat>?
         var icons: [String: CGFloat] = [:]
         if AXIsProcessTrusted(), let process = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
-            func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-                var result: CFTypeRef?
-                return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
-            }
-            func frame(_ element: AXUIElement) -> CGRect {
-                var origin = CGPoint.zero, size = CGSize.zero
-                if let v = value(element, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &origin) }
-                if let v = value(element, kAXSizeAttribute) { AXValueGetValue(v as! AXValue, .cgSize, &size) }
-                return CGRect(origin: origin, size: size)
-            }
+            let value = axValue, frame = axFrame
             let app = AXUIElementCreateApplication(process.processIdentifier)
             for list in (value(app, kAXChildrenAttribute) as? [AXUIElement]) ?? [] where (value(list, kAXRoleAttribute) as? String) == "AXList" {
                 let strip = frame(list)
